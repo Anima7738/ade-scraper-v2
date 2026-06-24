@@ -13,6 +13,7 @@ Flusso:
 """
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import unquote
 
 from dotenv import load_dotenv
 
@@ -197,7 +199,7 @@ class AdeScraperV2:
         return fatture
 
     async def download_xml(self, fattura):
-        """Download XML di una singola fattura"""
+        """Download del file fattura mantenendo integri anche i .p7m binari."""
         file_download = fattura.get("fileDownload", {})
         id_invio = file_download.get("idInvio") if file_download else None
         fattura_id = fattura.get("tipoInvio", "") + str(fattura.get("idFattura", ""))
@@ -213,8 +215,17 @@ class AdeScraperV2:
                         headers: { 'Accept': '*/*', 'x-b2bcookie': args.b2b, 'x-token': args.token }
                     });
                     if (!r.ok) return { status: r.status, error: 'Download fallito' };
-                    const text = await r.text();
-                    return { xml: text };
+                    const bytes = new Uint8Array(await r.arrayBuffer());
+                    let binary = '';
+                    const chunkSize = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunkSize) {
+                        binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+                    }
+                    return {
+                        content_base64: btoa(binary),
+                        content_type: r.headers.get('content-type') || '',
+                        content_disposition: r.headers.get('content-disposition') || ''
+                    };
                 } catch (e) {
                     return { error: e.message };
                 }
@@ -222,7 +233,23 @@ class AdeScraperV2:
             {"id": fattura_id, "b2b": self.b2b_cookie, "token": self.x_token},
         )
 
-        return result.get("xml")
+        if result.get("error"):
+            raise Exception(result["error"])
+
+        content_base64 = result.get("content_base64")
+        if not content_base64:
+            return None
+
+        content = base64.b64decode(content_base64)
+        filename = filename_from_content_disposition(result.get("content_disposition"))
+        if not filename:
+            filename = default_invoice_filename(fattura_id, content)
+
+        return {
+            "content": content,
+            "filename": filename,
+            "content_type": result.get("content_type", ""),
+        }
 
     async def close(self):
         """Chiudi browser"""
@@ -337,14 +364,72 @@ def save_fattura(conn, fattura, direzione, xml_content=None):
         return False
 
 
-def save_xml_file(xml_path, fattura_id, xml_content):
-    """Salva XML su file"""
-    if not xml_content:
-        return
+def filename_from_content_disposition(content_disposition):
+    """Estrae un filename RFC 6266/5987 da Content-Disposition."""
+    if not content_disposition:
+        return None
+
+    match = re.search(r"filename\*=UTF-8''([^;]+)", content_disposition, flags=re.IGNORECASE)
+    if match:
+        return sanitize_filename(unquote(match.group(1).strip()))
+
+    match = re.search(r'filename="?([^";]+)"?', content_disposition, flags=re.IGNORECASE)
+    if match:
+        return sanitize_filename(match.group(1).strip())
+
+    return None
+
+
+def sanitize_filename(filename):
+    filename = os.path.basename(filename or "")
+    filename = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)
+    filename = filename.strip("._")
+    return filename or None
+
+
+def default_invoice_filename(fattura_id, content):
+    if isinstance(content, bytes) and content.startswith(b"<?xml"):
+        return f"{fattura_id}.xml"
+    return f"{fattura_id}.xml.p7m"
+
+
+def invoice_file_content(downloaded_file):
+    if isinstance(downloaded_file, dict):
+        return downloaded_file.get("content")
+    return downloaded_file
+
+
+def invoice_xml_content_for_db(downloaded_file):
+    """Restituisce XML testuale solo quando il file scaricato e' davvero XML."""
+    content = invoice_file_content(downloaded_file)
+    if isinstance(content, bytes) and content.startswith(b"<?xml"):
+        return content.decode("utf-8")
+    if isinstance(content, str) and content.lstrip().startswith("<?xml"):
+        return content
+    return None
+
+
+def save_xml_file(xml_path, fattura_id, downloaded_file):
+    """Salva il file fattura su disco senza conversioni testuali."""
+    content = invoice_file_content(downloaded_file)
+    if not content:
+        return None
+
     os.makedirs(xml_path, exist_ok=True)
-    filepath = os.path.join(xml_path, f"{fattura_id}.xml")
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(xml_content)
+    filename = None
+    if isinstance(downloaded_file, dict):
+        filename = sanitize_filename(downloaded_file.get("filename"))
+    filename = filename or default_invoice_filename(fattura_id, content)
+    filepath = os.path.join(xml_path, filename)
+
+    if isinstance(content, bytes):
+        with open(filepath, "wb") as f:
+            f.write(content)
+    else:
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    return filepath
 
 
 async def main():
@@ -398,14 +483,15 @@ async def main():
 
         print(f"\n\033[1mSalvataggio {len(ricevute)} fatture ricevute...\033[0m")
         for f in ricevute:
-            xml = None
+            downloaded_file = None
             if not args.no_xml:
                 try:
-                    xml = await scraper.download_xml(f)
+                    downloaded_file = await scraper.download_xml(f)
                     fattura_id = f.get("tipoInvio", "") + str(f.get("idFattura", ""))
-                    save_xml_file(args.xml_dir, fattura_id, xml)
+                    save_xml_file(args.xml_dir, fattura_id, downloaded_file)
                 except Exception:
                     pass
+            xml = invoice_xml_content_for_db(downloaded_file)
             if save_fattura(conn, f, "ricevuta", xml):
                 new_count += 1
             else:
@@ -413,14 +499,15 @@ async def main():
 
         print(f"\033[1mSalvataggio {len(emesse)} fatture emesse...\033[0m")
         for f in emesse:
-            xml = None
+            downloaded_file = None
             if not args.no_xml:
                 try:
-                    xml = await scraper.download_xml(f)
+                    downloaded_file = await scraper.download_xml(f)
                     fattura_id = f.get("tipoInvio", "") + str(f.get("idFattura", ""))
-                    save_xml_file(args.xml_dir, fattura_id, xml)
+                    save_xml_file(args.xml_dir, fattura_id, downloaded_file)
                 except Exception:
                     pass
+            xml = invoice_xml_content_for_db(downloaded_file)
             if save_fattura(conn, f, "emessa", xml):
                 new_count += 1
             else:

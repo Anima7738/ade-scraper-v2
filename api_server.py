@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
-from ade_scraper import AdeScraperV2, init_db, save_fattura, save_xml_file, split_date_range
+from ade_scraper import AdeScraperV2, init_db, invoice_xml_content_for_db, save_fattura, save_xml_file, split_date_range
 
 load_dotenv()
 
@@ -77,28 +77,30 @@ def fetch_invoices():
             skip_count = 0
 
             for f in ricevute:
-                xml = None
+                downloaded_file = None
                 if download_xml:
                     try:
-                        xml = await scraper.download_xml(f)
+                        downloaded_file = await scraper.download_xml(f)
                         fid = f.get("tipoInvio", "") + str(f.get("idFattura", ""))
-                        save_xml_file(XML_PATH, fid, xml)
+                        save_xml_file(XML_PATH, fid, downloaded_file)
                     except Exception:
                         pass
+                xml = invoice_xml_content_for_db(downloaded_file)
                 if save_fattura(conn, f, "ricevuta", xml):
                     new_count += 1
                 else:
                     skip_count += 1
 
             for f in emesse:
-                xml = None
+                downloaded_file = None
                 if download_xml:
                     try:
-                        xml = await scraper.download_xml(f)
+                        downloaded_file = await scraper.download_xml(f)
                         fid = f.get("tipoInvio", "") + str(f.get("idFattura", ""))
-                        save_xml_file(XML_PATH, fid, xml)
+                        save_xml_file(XML_PATH, fid, downloaded_file)
                     except Exception:
                         pass
+                xml = invoice_xml_content_for_db(downloaded_file)
                 if save_fattura(conn, f, "emessa", xml):
                     new_count += 1
                 else:
